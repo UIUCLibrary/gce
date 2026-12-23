@@ -1,16 +1,22 @@
+def createUnixUVConfig(){
+    if(! fileExists('ci/jenkins/scripts/create_uv_config.sh')){
+        checkout scm
+    }
+    return sh(label: 'Setting up uv.toml config file', script: 'sh ci/jenkins/scripts/create_uv_config.sh $UV_INDEX_URL $UV_EXTRA_INDEX_URL', returnStdout: true).trim()
+}
+def createWindowsUVConfig(){
+    if(! fileExists('ci/jenkins/scripts/new-uv-global-config.ps1')){
+        checkout scm
+    }
+    return powershell(label: 'Setting up uv.toml config file', script: 'ci/jenkins/scripts/new-uv-global-config.ps1 $env:UV_INDEX_URL $env:UV_EXTRA_INDEX_URL', returnStdout: true).trim()
+}
+
 def createUVConfig(){
     if (isUnix()){
-        if(! fileExists('ci/jenkins/scripts/create_uv_config.sh')){
-            checkout scm
-        }
-        return sh(label: 'Setting up uv.toml config file', script: 'sh ci/jenkins/scripts/create_uv_config.sh $UV_INDEX_URL $UV_EXTRA_INDEX_URL', returnStdout: true).trim()
+        return createUnixUVConfig()
     } else {
-        if(! fileExists('ci/jenkins/scripts/new-uv-global-config.ps1')){
-            checkout scm
-        }
-        return powershell(label: 'Setting up uv.toml config file', script: 'ci/jenkins/scripts/new-uv-global-config.ps1 $env:UV_INDEX_URL $env:UV_EXTRA_INDEX_URL', returnStdout: true).trim()
+        return createWindowsUVConfig()
     }
-
 }
 
 def getVersion(){
@@ -308,46 +314,47 @@ pipeline {
                     stages{
                         stage('Create .msi Installer'){
                             agent {
-                               dockerfile {
-                                   filename 'ci/docker/windows/Dockerfile'
-                                   label 'windows && x86_64 && docker'
-                                   args "--label=purpose=ci --label \"JOB_NAME=\$JOB_NAME\" --label \"absoluteUrl=${currentBuild.absoluteUrl}\" --label \"BUILD_NUMBER=${currentBuild.number}\" " +
-                                        "--mount type=volume,source=uv_python_cache_dir,target=${env.UV_PYTHON_CACHE_DIR} " +
-                                        "--mount type=volume,source=pipcache,target=${env.PIP_CACHE_DIR} " +
-                                        "--mount type=volume,source=uv_cache_dir,target=${env.UV_CACHE_DIR} " +
-                                        "--mount type=volume,source=msvc-runtime,target=${env.VC_RUNTIME_INSTALLER_LOCATION}"
-                               }
+                                label 'windows && x86_64 && docker'
                             }
                             when{
                                 equals expected: true, actual: params.PACKAGE_WINDOWS_INSTALLER
                                 beforeAgent true
                                 beforeOptions true
                             }
-                            environment{
-                                UV_CONFIG_FILE=createUVConfig()
-                            }
                             steps{
-                                timeout(time: 10, unit: 'MINUTES'){
-                                    bat 'powershell scripts/create-windows-distribution.ps1'
-                                }
-                                archiveArtifacts artifacts: 'dist/*.msi', fingerprint: true
-                                stash includes: 'dist/*.msi', name: 'STANDALONE_WINDOWS_X86_64_INSTALLER'
-                                stash includes: 'ci/jenkins/scripts/**', name: 'JENKINS_SCRIPTS'
-                            }
-                            post{
-                                failure{
-                                    archiveArtifacts artifacts: 'build/**/CPackConfig.cmake,build/**/wix.log'
-                                }
-                                cleanup{
-                                    cleanWs(
-                                        deleteDirs: true,
-                                        patterns: [
-                                            [pattern: 'uv.toml', type: 'INCLUDE'],
-                                            [pattern: 'build/', type: 'INCLUDE'],
-                                            [pattern: 'dist/', type: 'INCLUDE'],
-                                            [pattern: 'venv/', type: 'INCLUDE'],
-                                        ]
-                                    )
+                                script{
+                                    def image
+                                    try{
+                                        image = docker.build(UUID.randomUUID().toString(), '-f ci/docker/windows/Dockerfile .')
+                                        try{
+                                            image.inside(
+                                                "--label=purpose=ci --label \"JOB_NAME=\$JOB_NAME\" --label \"absoluteUrl=${currentBuild.absoluteUrl}\" --label \"BUILD_NUMBER=${currentBuild.number}\" " +
+                                                "--mount type=volume,source=uv_python_cache_dir,target=${env.UV_PYTHON_CACHE_DIR} " +
+                                                "--mount type=volume,source=pipcache,target=${env.PIP_CACHE_DIR} " +
+                                                "--mount type=volume,source=uv_cache_dir,target=${env.UV_CACHE_DIR} " +
+                                                "--mount type=volume,source=msvc-runtime,target=${env.VC_RUNTIME_INSTALLER_LOCATION}"
+                                            ){
+                                                withEnv(["UV_CONFIG_FILE=${createWindowsUVConfig()}"]){
+                                                    timeout(time: 10, unit: 'MINUTES'){
+                                                        bat 'powershell scripts/create-windows-distribution.ps1'
+                                                    }
+                                                    archiveArtifacts artifacts: 'dist/*.msi', fingerprint: true
+                                                    stash includes: 'dist/*.msi', name: 'STANDALONE_WINDOWS_X86_64_INSTALLER'
+                                                    stash includes: 'ci/jenkins/scripts/**', name: 'JENKINS_SCRIPTS'
+                                                }
+                                            }
+                                        } finally{
+                                            if(fileExists('.git')){
+                                                bat "${tool(name: 'Default', type: 'git')} clean -dfx"
+                                            } else {
+                                                bat 'powershell -Command "Remove-Item -Recurse -Force build"'
+                                            }
+                                        }
+                                    } finally{
+                                        if(image){
+                                            image.remove()
+                                        }
+                                    }
                                 }
                             }
                         }
